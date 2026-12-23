@@ -22,8 +22,10 @@ Usage:
     python -m bluesky_disinfo.analyze
 """
 
+# Keep modern type-hint syntax available on the project's supported Python versions.
 from __future__ import annotations
 
+# CLI, JSON summary, logging, and filesystem paths.
 import argparse
 import json
 import logging
@@ -33,6 +35,7 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")  # no GUI needed; safe on servers and CI
+# These imports must follow matplotlib.use("Agg"), hence the E402 noqa markers.
 import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 import seaborn as sns  # noqa: E402
@@ -47,6 +50,7 @@ DEFAULT_MONTHLY = Path("outputs/monthly_metrics.csv")
 DEFAULT_SUMMARY = Path("outputs/summary.json")
 DEFAULT_CHARTS = Path("outputs/charts")
 
+# CSV round-trips can turn booleans into strings; these tokens count as True.
 TRUE_STRINGS = {"true", "1", "yes", "t"}
 
 # Paper study window: January 2024 to December 2025 (24 months).
@@ -69,6 +73,7 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
     for col in ["is_ai", "has_disinformation", *STRATEGIES]:
         df[col] = to_bool(df[col])
     before = len(df)
+    # Failed API calls leave None labels; those posts cannot enter monthly rates.
     df = df.dropna(subset=["is_ai", "has_disinformation", *STRATEGIES])
     if len(df) < before:
         logger.warning("Dropped %d rows with missing labels", before - len(df))
@@ -76,6 +81,7 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
     df["has_disinformation"] = df["has_disinformation"].astype(bool)
     for s in STRATEGIES:
         df[s] = df[s].astype(bool)
+    # PR counts a post as persuasive if any one of the six strategies is present.
     df["has_persuasion"] = df[STRATEGIES].any(axis=1)
     if "month" not in df.columns:
         created = pd.to_datetime(df["created_at"], utc=True, format="ISO8601")
@@ -118,26 +124,29 @@ def monthly_metrics(df: pd.DataFrame) -> pd.DataFrame:
             "month": month,
             "n_posts": len(g),
             "n_ai": int(ai.sum()),
-            "AR": float(ai.mean()),
+            "AR": float(ai.mean()),  # share of posts labelled AI-generated
             "DR": float(g["has_disinformation"].mean()),
             "PR": float(g["has_persuasion"].mean()),
+            # Cross-counts used later for growth of AI+disinfo and human+disinfo, etc.
             "ai_disinfo_count": int((ai & g["has_disinformation"]).sum()),
             "human_disinfo_count": int((~ai & g["has_disinformation"]).sum()),
             "ai_persuasion_count": int((ai & g["has_persuasion"]).sum()),
             "human_persuasion_count": int((~ai & g["has_persuasion"]).sum()),
         }
-        row["HR"] = 1.0 - row["AR"]
+        row["HR"] = 1.0 - row["AR"]  # human rate is the complement of the AI rate
         for s in STRATEGIES:
             row[f"{s}_rate"] = float(g[s].mean())
         rows.append(row)
     cols = ["month", "n_posts", "n_ai", "AR", "HR", "DR", "PR"]
     out = pd.DataFrame(rows)
+    # Keep the headline metrics first, then the extra count/strategy columns.
     return out[cols + [c for c in out.columns if c not in cols]] if rows else out
 
 
 def growth_rate(series: pd.Series) -> float | None:
     """Relative change from the first to the last value: (last - first) / first."""
     series = series.dropna()
+    # Division by a zero first value is undefined, so growth is reported as missing.
     if len(series) < 2 or series.iloc[0] == 0:
         return None
     return float((series.iloc[-1] - series.iloc[0]) / series.iloc[0])
@@ -145,6 +154,7 @@ def growth_rate(series: pd.Series) -> float | None:
 
 def correlation(x: pd.Series, y: pd.Series) -> dict:
     """Pearson r and Spearman rho with two-sided p-values (None if undefined)."""
+    # Need at least 3 months and some variation; otherwise r / rho are undefined.
     if len(x) < 3 or x.nunique() < 2 or y.nunique() < 2:
         return {"n": int(len(x)), "pearson_r": None, "pearson_p": None,
                 "spearman_rho": None, "spearman_p": None}
@@ -178,6 +188,7 @@ def summarize(monthly: pd.DataFrame) -> dict:
 
 
 def plot_monthly_rates(monthly: pd.DataFrame, path: Path) -> None:
+    """Line chart of monthly AR, DR, and PR, saved as a PNG."""
     sns.set_theme(style="whitegrid")
     fig, ax = plt.subplots(figsize=(10, 5))
     for col, label in [("AR", "AI rate (AR)"), ("DR", "Disinformation rate (DR)"),
@@ -185,19 +196,21 @@ def plot_monthly_rates(monthly: pd.DataFrame, path: Path) -> None:
         ax.plot(monthly["month"], monthly[col], marker="o", label=label)
     ax.set_xlabel("Month")
     ax.set_ylabel("Share of sampled posts")
-    ax.set_ylim(0, 1)
+    ax.set_ylim(0, 1)  # rates are shares, so the axis is always 0 to 1
     ax.set_title("Monthly AI, disinformation and persuasion rates")
     ax.tick_params(axis="x", rotation=60)
     ax.legend()
     fig.tight_layout()
     fig.savefig(path, dpi=150)
-    plt.close(fig)
+    plt.close(fig)  # free the figure so a long run does not keep every chart in memory
 
 
 def plot_strategy_heatmap(monthly: pd.DataFrame, path: Path) -> None:
+    """Pearson correlation heatmap among monthly AR, DR, PR, and strategy rates."""
     cols = ["AR", "DR", "PR"] + [f"{s}_rate" for s in STRATEGIES]
     corr = monthly[cols].corr(method="pearson")
     fig, ax = plt.subplots(figsize=(9, 7))
+    # annot=True prints the r value in each cell; vlag is a diverging -1..1 palette.
     sns.heatmap(corr, annot=True, fmt=".2f", cmap="vlag", vmin=-1, vmax=1, ax=ax)
     ax.set_title("Pearson correlation of monthly rates")
     fig.tight_layout()
@@ -206,6 +219,7 @@ def plot_strategy_heatmap(monthly: pd.DataFrame, path: Path) -> None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse analysis output paths and the optional month window."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--monthly-output", type=Path, default=DEFAULT_MONTHLY)
@@ -219,6 +233,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: write monthly metrics, summary JSON, and charts."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
     if not args.input.exists():
@@ -242,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = summarize(monthly)
     summary["n_posts"] = int(len(df))
     summary["month_window"] = {"start": args.start_month, "end": args.end_month}
+    # Detect mock inputs so a smoke-test run cannot be mistaken for real findings.
     summary["mock_detection"] = bool((raw.get("detector_model") == "mock").any())
     summary["mock_labels"] = bool(
         raw.get("pcot_reasoning", pd.Series(dtype=str)).astype(str).str.startswith("MOCK").any()

@@ -33,8 +33,10 @@ Usage:
     python -m bluesky_disinfo.pcot_labeler --max-posts 100 --delay 3.0
 """
 
+# Keep modern type-hint syntax available on the project's supported Python versions.
 from __future__ import annotations
 
+# CLI, hashing for mock labels, JSON logs, env vars, timing, and UTC timestamps.
 import argparse
 import hashlib
 import json
@@ -45,18 +47,21 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+# pandas for the detected-posts table; dotenv for API keys; Pydantic for the label schema.
 import pandas as pd
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 
 logger = logging.getLogger("pcot_labeler")
 
+# Bump this string if the prompt wording changes, so old run logs stay interpretable.
 PROMPT_VERSION = "pcot-v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_INPUT = Path("data/processed/detected_posts.csv")
 DEFAULT_OUTPUT = Path("data/processed/labeled_posts.csv")
 DEFAULT_LOG = Path("data/processed/pcot_run_log.json")
 
+# Column names written to labeled_posts.csv, matching the six PCoT strategies.
 STRATEGIES = [
     "attack_on_reputation",
     "justification",
@@ -93,9 +98,12 @@ class PCoTLabel(BaseModel):
     has_disinformation: bool = Field(
         description="True if the post spreads false or misleading claims"
     )
+    # ge/le reject confidences outside 0..1 so a bad model reply cannot sneak through.
     confidence: float = Field(ge=0.0, le=1.0, description="Annotator confidence between 0 and 1")
 
 
+# System prompt: define the six strategies, ask for reasoning first, then the labels.
+# The last instruction tells the model to ignore jailbreak-style text inside the post.
 SYSTEM_PROMPT = """You are an annotator for political social media posts.
 Analyse the post with Persuasion-Augmented Chain-of-Thought (PCoT).
 
@@ -116,8 +124,10 @@ Return only the structured answer."""
 
 
 def build_messages(text: str) -> list[dict]:
+    """Wrap one post as a system + user chat pair for the OpenAI-compatible API."""
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
+        # Delimiters make it obvious where untrusted post text starts and ends.
         {"role": "user", "content": f"Post:\n<<<\n{text}\n>>>"},
     ]
 
@@ -130,20 +140,25 @@ def count_tokens(text: str, model: str) -> int:
         try:
             enc = tiktoken.encoding_for_model(model)
         except KeyError:
+            # Unknown model names (Groq, Ollama, ...) still get a modern OpenAI encoding.
             enc = tiktoken.get_encoding("o200k_base")
         return len(enc.encode(text))
     except Exception:  # tiktoken missing or encoding download failed
+        # Dry-run cost estimates should still work offline.
         return max(1, len(text) // 4)
 
 
 def get_prices(model: str) -> tuple[float | None, float | None]:
+    """Return (input, output) USD prices per 1M tokens, or (None, None) if unknown."""
     env_in, env_out = os.getenv("PRICE_INPUT_PER_M"), os.getenv("PRICE_OUTPUT_PER_M")
     if env_in and env_out:
+        # Explicit overrides win, which is how Groq/other models get a cost estimate.
         return float(env_in), float(env_out)
     return PRICES_PER_M.get(model, (None, None))
 
 
 def estimate_cost_usd(prompt_tokens: int, completion_tokens: int, model: str) -> float | None:
+    """Convert token counts into USD using the configured per-million prices."""
     price_in, price_out = get_prices(model)
     if price_in is None or price_out is None:
         return None
@@ -151,12 +166,14 @@ def estimate_cost_usd(prompt_tokens: int, completion_tokens: int, model: str) ->
 
 
 def estimate_prompt_tokens(texts: list[str], model: str) -> int:
+    """Sum prompt tokens for every post, counting both system and user messages."""
     return sum(count_tokens(m["content"], model) for t in texts for m in build_messages(t))
 
 
 def mock_label(text: str) -> PCoTLabel:
     """Deterministic fake label derived from a hash (offline pipeline testing only)."""
     h = hashlib.sha256(text.encode("utf-8")).digest()
+    # Each strategy uses a different hash byte so flags are mixed but repeatable.
     flags = {name: bool(h[i] % 3 == 0) for i, name in enumerate(STRATEGIES)}
     return PCoTLabel(
         reasoning="MOCK label for offline pipeline testing; not a real annotation.",
@@ -167,6 +184,7 @@ def mock_label(text: str) -> PCoTLabel:
 
 
 def label_to_row(label: PCoTLabel) -> dict:
+    """Flatten a PCoTLabel into CSV columns."""
     row = {name: getattr(label.strategies, name) for name in STRATEGIES}
     row["has_disinformation"] = label.has_disinformation
     row["pcot_confidence"] = label.confidence
@@ -175,6 +193,7 @@ def label_to_row(label: PCoTLabel) -> dict:
 
 
 def empty_row() -> dict:
+    """Placeholder columns when an API call fails, so the CSV still has every post."""
     return {
         **{s: None for s in STRATEGIES},
         "has_disinformation": None,
@@ -192,6 +211,7 @@ class PCoTClient:
         kwargs: dict = {}
         base_url = os.getenv("OPENAI_BASE_URL")
         if base_url:
+            # Point the same SDK at Groq, Gemini, Ollama, or another compatible host.
             kwargs["base_url"] = base_url
         if not os.getenv("OPENAI_API_KEY") and (base_url or "").startswith("http://localhost"):
             kwargs["api_key"] = "ollama"  # local servers ignore the key but the SDK requires one
@@ -201,6 +221,7 @@ class PCoTClient:
 
     def _call_with_rate_limit_backoff(self, fn):
         """Run fn, retrying RateLimitError after 5s, then 10s, then 20s."""
+        # The extra None attempt is the last try: if it fails, re-raise instead of sleeping.
         for attempt, wait_s in enumerate((*RATE_LIMIT_BACKOFF_S, None)):
             try:
                 return fn()
@@ -218,10 +239,11 @@ class PCoTClient:
         raise RuntimeError("unreachable")
 
     def _parse_structured(self, messages: list[dict]) -> tuple[object, PCoTLabel]:
+        """Ask the provider to parse the reply directly into the PCoTLabel schema."""
         completion = self.client.chat.completions.parse(
             model=self.model,
             messages=messages,
-            temperature=0,
+            temperature=0,  # deterministic-as-possible labels for a research rerun
             response_format=PCoTLabel,
         )
         parsed = completion.choices[0].message.parsed
@@ -230,6 +252,7 @@ class PCoTClient:
         return completion, parsed
 
     def _label_json_mode(self, messages: list[dict]) -> tuple[object, PCoTLabel]:
+        """Fallback for providers that cannot enforce a JSON schema."""
         schema_hint = "Respond with JSON matching this schema: " + json.dumps(
             PCoTLabel.model_json_schema()
         )
@@ -240,9 +263,11 @@ class PCoTClient:
             response_format={"type": "json_object"},
         )
         content = completion.choices[0].message.content or "{}"
+        # Pydantic still validates types, required fields, and confidence range.
         return completion, PCoTLabel.model_validate_json(content)
 
     def label(self, text: str) -> tuple[PCoTLabel, dict]:
+        """Label one post and return the structured answer plus token/latency stats."""
         messages = build_messages(text)
         started = time.perf_counter()
         try:
@@ -268,11 +293,13 @@ class PCoTClient:
 
 
 def select_texts(df: pd.DataFrame) -> pd.Series:
+    """Prefer cleaned post text; fall back to the original text column."""
     col = "clean_text" if "clean_text" in df.columns else "text"
     return df[col].fillna("").astype(str)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse labelling flags, including --dry-run and the API spend cap."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -298,9 +325,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: label detected posts and write labeled_posts.csv plus a run log."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     load_dotenv()
     args = parse_args(argv)
+    # CLI --model wins, then OPENAI_MODEL, then the paper's gpt-4o-mini default.
     model = args.model or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
     if args.delay < 0:
         logger.error("--delay must be >= 0")
@@ -315,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         df = df.head(args.max_posts).copy()
     texts = select_texts(df).tolist()
 
+    # Run log records model, prompt version, and per-call token usage for later audit.
     run_log: dict = {
         "started_at": datetime.now(UTC).isoformat(),
         "model": model,
@@ -368,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_log["calls"].append({"index": i, "ok": True, **stats})
             except (ValidationError, Exception) as exc:  # keep going; record the failure
                 failures += 1
+                # Keep a row of missing labels so later analysis can drop this post.
                 rows.append(empty_row())
                 run_log["calls"].append({"index": i, "ok": False, "error": str(exc)[:300]})
                 logger.warning("Post %d failed: %s", i, exc)
@@ -385,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_log["finished_at"] = datetime.now(UTC).isoformat()
 
+    # Glue original detection columns to the new PCoT label columns.
     out = pd.concat([df.reset_index(drop=True), pd.DataFrame(rows)], axis=1)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(args.output, index=False)
