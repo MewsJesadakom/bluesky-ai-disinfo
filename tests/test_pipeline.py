@@ -1,6 +1,13 @@
-"""Unit tests for the bluesky-ai-disinfo pipeline (no network, no model downloads, no API calls)."""
+"""Unit tests for the bluesky-ai-disinfo pipeline.
 
-# Keep modern type-hint syntax available on the project's supported Python versions.
+Why these tests exist:
+    CI must prove the cleaning rules, schema checks, metric formulas, and CLI
+    defaults without calling Bluesky, downloading OSM-Det, or spending LLM API
+    credit. Each test uses a tiny in-memory table or a temporary directory.
+
+These tests do not measure detector accuracy or reproduce the paper's numbers.
+"""
+
 from __future__ import annotations
 
 import json
@@ -9,12 +16,11 @@ import pandas as pd
 import pytest
 from pydantic import ValidationError
 
-# Import the pipeline modules under test. collect helpers are imported by name.
 from bluesky_disinfo import analyze, detect_ai, pcot_labeler, preprocess
 from bluesky_disinfo.collect import month_windows, post_to_record
 from bluesky_disinfo.pcot_labeler import PCoTLabel, PersuasionStrategies
 
-# A long English post used by several tests; it is over the 150-character filter.
+# Shared English fixture: long enough to pass the 150-character cleaning rule.
 LONG_EN = (
     "The government announced a new policy today and many citizens are debating whether "
     "democracy is being respected by the republican leadership in this long discussion."
@@ -23,40 +29,42 @@ LONG_EN = (
 
 # ---------------------------------------------------------------- preprocessing
 def test_strip_urls_removes_links_and_collapses_whitespace():
-    # URLs and extra spaces should disappear; the remaining words should stay readable.
+    """URL stripping should leave readable words and drop both http and www links."""
     text = "Read   this https://example.com/a?b=1 and www.example.org/x  now"
     assert preprocess.strip_urls(text) == "Read this and now"
 
 
 def test_english_filter_accepts_english_and_rejects_other_scripts():
-    # Latin-script English should pass the 90% letter-share rule.
+    """Keep Latin-script English; drop Thai posts and posts tagged as non-English."""
     assert preprocess.is_english(LONG_EN)
     thai = "รัฐบาลประกาศนโยบายใหม่ในวันนี้และประชาชนจำนวนมากกำลังถกเถียงกันเรื่องประชาธิปไตย"
-    # Thai letters are not Latin, so the character-based English check should fail.
     assert not preprocess.is_english(thai)
     mixed = "democracy ประชาธิปไตย รัฐบาล นโยบาย ประชาชน ประเทศ"
-    # A mixed post with mostly non-Latin letters should also fail.
     assert not preprocess.is_english(mixed)
-    # Bluesky language tag overrides when it says the post is not English.
+    # A Bluesky language tag other than English overrides the character-based check.
     assert not preprocess.is_english(LONG_EN, langs=["ja"])
 
 
 def _raw_frame() -> pd.DataFrame:
-    """Tiny raw table covering duplicates, short posts, non-English posts, and two months."""
+    """Build a tiny raw table that exercises every cleaning filter.
+
+    Rows:
+        a: valid January English post
+        duplicate of a by URI
+        b: same text as a after case/URL normalisation
+        c: too short
+        d: long Thai post
+        e: valid February English post
+    """
     short = "Too short to keep."
     rows = [
         {"uri": "a", "created_at": "2024-01-05T10:00:00Z", "text": LONG_EN, "langs": ["en"]},
-        # duplicate URI
         {"uri": "a", "created_at": "2024-01-05T10:00:00Z", "text": LONG_EN, "langs": ["en"]},
-        # duplicate text (different URI, different case / URL noise)
         {"uri": "b", "created_at": "2024-01-06T10:00:00Z",
          "text": LONG_EN.upper() + " https://t.co/abc", "langs": ["en"]},
-        # too short
         {"uri": "c", "created_at": "2024-01-07T10:00:00Z", "text": short, "langs": ["en"]},
-        # non-English but long
         {"uri": "d", "created_at": "2024-02-01T10:00:00Z",
          "text": "รัฐบาลประกาศนโยบายใหม่ในวันนี้ " * 8, "langs": []},
-        # valid February post
         {"uri": "e", "created_at": "2024-02-03T10:00:00Z",
          "text": "Another long post about the election campaign and the voters who will decide "
                  "the future of the country in November according to several national polls "
@@ -67,27 +75,28 @@ def _raw_frame() -> pd.DataFrame:
 
 
 def test_deduplicate_by_uri_and_normalized_text():
+    """Dedup should drop the repeated URI and the case/URL copy, and keep first occurrences."""
     deduped = preprocess.deduplicate(_raw_frame())
-    # "a" is kept once; "b" is dropped as a text duplicate of "a". Short/Thai rows remain here.
     assert list(deduped["uri"]) == ["a", "c", "d", "e"]
 
 
 def test_length_filter_drops_posts_shorter_than_150_chars():
+    """The paper's length rule should remove short posts after URL stripping."""
     cleaned = preprocess.clean_posts(_raw_frame(), min_length=150)
     assert "c" not in set(cleaned["uri"])
     assert (cleaned["clean_text"].str.len() >= 150).all()
 
 
 def test_clean_posts_applies_all_filters_and_assigns_month():
+    """After all filters, only the two valid English posts should remain, with YYYY-MM months."""
     cleaned = preprocess.clean_posts(_raw_frame())
-    # Only the two valid English posts survive dedupe + language + length filters.
     assert set(cleaned["uri"]) == {"a", "e"}
     months = dict(zip(cleaned["uri"], cleaned["month"], strict=True))
     assert months == {"a": "2024-01", "e": "2024-02"}
 
 
 def test_stratified_sampling_caps_each_month_and_is_reproducible():
-    # 20 January posts and 10 February posts; sample 5 from each month.
+    """Monthly sampling should cap each month and return the same rows for the same seed."""
     df = pd.DataFrame(
         {
             "uri": [f"p{i}" for i in range(30)],
@@ -98,23 +107,22 @@ def test_stratified_sampling_caps_each_month_and_is_reproducible():
     s1 = preprocess.stratified_sample_by_month(df, sample_per_month=5, seed=42)
     s2 = preprocess.stratified_sample_by_month(df, sample_per_month=5, seed=42)
     assert s1.groupby("month").size().to_dict() == {"2024-01": 5, "2024-02": 5}
-    # Same seed must return the same rows in the same order.
     pd.testing.assert_frame_equal(s1, s2)
 
 
 # ---------------------------------------------------------------- collection helpers
 def test_month_windows_cover_range_inclusive():
+    """A mid-month start through March should yield three windows and an exclusive April end."""
     from datetime import date
 
-    # Mid-January start through the last day of March should yield three month windows.
     windows = list(month_windows(date(2024, 1, 15), date(2024, 3, 31)))
     assert [w[0] for w in windows] == ["2024-01", "2024-02", "2024-03"]
     assert windows[0][1].date() == date(2024, 1, 15)
-    # Exclusive end of the last window is 1 April, because searchPosts "until" is exclusive.
     assert windows[-1][2].date() == date(2024, 4, 1)
 
 
 def test_post_to_record_keeps_public_fields_only():
+    """Collection records should keep public post fields and drop author handles."""
     post = {
         "uri": "at://did/app.bsky.feed.post/1",
         "indexedAt": "2024-05-01T00:00:00Z",
@@ -124,25 +132,23 @@ def test_post_to_record_keeps_public_fields_only():
     rec = post_to_record(post, "democracy")
     assert rec["text"] == "hello"
     assert rec["keyword"] == "democracy"
-    # Privacy check: author handles must not be stored.
     assert "author" not in rec
     assert post_to_record({"record": {"text": ""}}, "x") is None
 
 
 # ---------------------------------------------------------------- detection
 def test_mock_detector_is_deterministic_and_threshold_sweep_counts():
+    """Mock scores must be stable, and the sweep table must count posts above each cut-off."""
     probs = pd.Series([detect_ai.mock_ai_prob(t) for t in ["a", "b", "a"]])
-    # Same text must produce the same mock score.
     assert probs[0] == probs[2]
     assert ((probs >= 0) & (probs < 1)).all()
     table = detect_ai.threshold_sweep(pd.Series([0.1, 0.4, 0.6, 0.9]), [0.3, 0.5, 0.7])
-    # Threshold 0.3 flags 3 posts, 0.5 flags 2, 0.7 flags 1.
     assert table["n_ai"].tolist() == [3, 2, 1]
 
 
 # ---------------------------------------------------------------- PCoT schema and cost
 def _valid_label() -> dict:
-    """A schema-valid PCoT answer used by several labeler tests."""
+    """Return a schema-valid PCoT answer used by the labeler tests."""
     return {
         "reasoning": "The post attacks a politician and urges readers to vote.",
         "strategies": {
@@ -159,22 +165,22 @@ def _valid_label() -> dict:
 
 
 def test_pcot_schema_accepts_valid_and_rejects_invalid():
+    """Pydantic should accept a complete label and reject bad confidence or a missing strategy."""
     label = PCoTLabel.model_validate(_valid_label())
     assert label.strategies.call is True
 
-    # Confidence above 1.0 must fail Pydantic validation.
     bad_conf = _valid_label() | {"confidence": 1.5}
     with pytest.raises(ValidationError):
         PCoTLabel.model_validate(bad_conf)
 
     missing = _valid_label()
     del missing["strategies"]["call"]
-    # Every strategy field is required; a missing "call" flag is invalid.
     with pytest.raises(ValidationError):
         PersuasionStrategies.model_validate(missing["strategies"])
 
 
 def test_mock_labels_are_deterministic_and_valid():
+    """The same text should produce the same mock label, with confidence inside 0..1."""
     a = pcot_labeler.mock_label(LONG_EN)
     b = pcot_labeler.mock_label(LONG_EN)
     assert a == b
@@ -182,17 +188,16 @@ def test_mock_labels_are_deterministic_and_valid():
 
 
 def test_dry_run_cost_estimation_matches_price_formula():
-    # gpt-4o-mini: $0.15 / 1M input, $0.60 / 1M output.
+    """Cost estimation should follow the gpt-4o-mini prices and return None for unknown models."""
     cost = pcot_labeler.estimate_cost_usd(1_000_000, 1_000_000, "gpt-4o-mini")
     assert cost == pytest.approx(0.75)
-    # Unknown models have no default price unless PRICE_* env vars are set.
     assert pcot_labeler.estimate_cost_usd(1000, 1000, "some-unknown-model") is None
     tokens = pcot_labeler.estimate_prompt_tokens([LONG_EN, LONG_EN], "gpt-4o-mini")
     assert tokens > 0
 
 
 def test_dry_run_cli_writes_mock_labels_and_log(tmp_path, monkeypatch):
-    # Dry-run must work even when no API key is present.
+    """--dry-run should write mock labels and a run log even when no API key is set."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     inp = tmp_path / "detected.csv"
     pd.DataFrame({"uri": ["a", "b"], "clean_text": [LONG_EN, LONG_EN + " More."],
@@ -210,7 +215,7 @@ def test_dry_run_cli_writes_mock_labels_and_log(tmp_path, monkeypatch):
 
 
 def _rate_limit_error():
-    """Build a real OpenAI RateLimitError without calling the network."""
+    """Build a real OpenAI RateLimitError without making a network call."""
     import httpx2
     from openai import RateLimitError
 
@@ -220,6 +225,8 @@ def _rate_limit_error():
 
 
 class _FakeMessage:
+    """Stand-in for an SDK message that may contain parsed output or raw JSON."""
+
     def __init__(self, parsed=None, content=None):
         self.parsed = parsed
         self.content = content
@@ -242,10 +249,14 @@ class _FakeCompletion:
 
 
 def _stub_client(parse, create):
-    """PCoTClient with a fake chat API so tests never leave the machine."""
+    """Build a PCoTClient whose chat API is replaced by local callables.
+
+    Why this exists:
+        Rate-limit and fallback tests need to control parse() and create()
+        without constructing a real OpenAI client or sending HTTP requests.
+    """
     from openai import RateLimitError
 
-    # Skip __init__ so the real OpenAI client is never constructed.
     client = pcot_labeler.PCoTClient.__new__(pcot_labeler.PCoTClient)
     client.model = "gpt-4o-mini"
     client._rate_limit_error = RateLimitError
@@ -268,13 +279,14 @@ def _stub_client(parse, create):
 
 
 def test_delay_flag_parses():
+    """--delay should default to 0 and accept a float such as 3.0."""
     assert pcot_labeler.parse_args([]).delay == 0.0
     assert pcot_labeler.parse_args(["--delay", "3.0"]).delay == 3.0
 
 
 def test_rate_limit_retries_without_json_fallback(monkeypatch):
+    """Two rate-limit failures should retry structured parsing and never call JSON mode."""
     sleeps: list[float] = []
-    # Record backoff sleeps instead of actually waiting 5s then 10s.
     monkeypatch.setattr(pcot_labeler.time, "sleep", lambda s: sleeps.append(s))
     attempts = {"parse": 0, "create": 0}
     label = PCoTLabel.model_validate(_valid_label())
@@ -291,13 +303,13 @@ def test_rate_limit_retries_without_json_fallback(monkeypatch):
 
     got, stats = _stub_client(parse, create).label(LONG_EN)
     assert got == label
-    # Two failures then success: parse ran 3 times, JSON mode never ran.
     assert attempts == {"parse": 3, "create": 0}
     assert sleeps == [5.0, 10.0]
     assert stats["prompt_tokens"] == 10
 
 
 def test_rate_limit_exhausted_does_not_fall_back(monkeypatch):
+    """After retries are exhausted, re-raise the rate-limit error and skip JSON mode."""
     monkeypatch.setattr(pcot_labeler.time, "sleep", lambda s: None)
     from openai import RateLimitError
 
@@ -307,16 +319,15 @@ def test_rate_limit_exhausted_does_not_fall_back(monkeypatch):
     def create():
         raise AssertionError("JSON mode must not run after a rate limit")
 
-    # After the backoff budget is spent, the original RateLimitError should surface.
     with pytest.raises(RateLimitError):
         _stub_client(parse, create).label(LONG_EN)
 
 
 def test_schema_failure_still_falls_back_to_json_mode():
+    """If structured parsing is unsupported, JSON mode should still return a validated label."""
     label = PCoTLabel.model_validate(_valid_label())
 
     def parse():
-        # Simulate a provider that cannot enforce structured outputs.
         raise ValueError("structured outputs unsupported")
 
     def create():
@@ -329,7 +340,13 @@ def test_schema_failure_still_falls_back_to_json_mode():
 
 # ---------------------------------------------------------------- analysis metrics
 def _labeled_frame() -> pd.DataFrame:
-    # Month 1: 4 posts, 1 AI; month 2: 4 posts, 2 AI; month 3: 4 posts, 3 AI.
+    """Build three months of labelled posts with known AR, DR, and PR.
+
+    Construction:
+        Each month has 4 posts. AI counts are 1, 2, then 3.
+        Disinformation is set equal to is_ai, so AR and DR correlate perfectly.
+        Justification is the opposite of is_ai, so that correlation is -1.
+    """
     rows = []
     plan = {"2024-01": 1, "2024-02": 2, "2024-03": 3}
     for month, n_ai in plan.items():
@@ -339,7 +356,6 @@ def _labeled_frame() -> pd.DataFrame:
                 {
                     "month": month,
                     "is_ai": is_ai,
-                    # disinformation tracks AI exactly here -> correlation 1
                     "has_disinformation": is_ai,
                     "attack_on_reputation": is_ai,
                     "justification": not is_ai,
@@ -353,42 +369,40 @@ def _labeled_frame() -> pd.DataFrame:
 
 
 def test_monthly_rates_ar_hr_dr_pr():
+    """Monthly AR, HR, DR, and PR should match the hand-built fixture counts."""
     df = analyze.prepare(_labeled_frame())
     m = analyze.monthly_metrics(df).set_index("month")
-    # 1 of 4 posts AI in January -> AR 0.25, HR 0.75.
     assert m.loc["2024-01", "AR"] == pytest.approx(0.25)
     assert m.loc["2024-01", "HR"] == pytest.approx(0.75)
     assert m.loc["2024-02", "DR"] == pytest.approx(0.5)
-    # PR: posts with >= 1 strategy. In 2024-03, AI posts have attack_on_reputation,
-    # human post i==3 has call -> all 4 posts have a strategy.
+    # In 2024-03 every post has at least one strategy, so PR is 1.0.
     assert m.loc["2024-03", "PR"] == pytest.approx(1.0)
     assert (m["HR"] + m["AR"]).round(6).eq(1.0).all()
 
 
 def test_correlations_and_growth():
+    """Fixture correlations should be +1 or -1, and growth from 1 AI post to 3 should be +200%."""
     df = analyze.prepare(_labeled_frame())
     m = analyze.monthly_metrics(df)
     c = analyze.correlation(m["AR"], m["DR"])
-    # DR was constructed to follow AR exactly, so both correlations should be 1.
     assert c["pearson_r"] == pytest.approx(1.0)
     assert c["spearman_rho"] == pytest.approx(1.0)
     neg = analyze.correlation(m["AR"], m["justification_rate"])
     assert neg["pearson_r"] == pytest.approx(-1.0)
-    # AI count grows from 1 to 3 -> +200%
     assert analyze.growth_rate(m["n_ai"]) == pytest.approx(2.0)
-    # Growth from a zero baseline is undefined.
     assert analyze.growth_rate(pd.Series([0, 5])) is None
 
 
 def test_prepare_drops_rows_with_missing_labels():
+    """A failed PCoT label should remove that post before monthly rates are computed."""
     df = _labeled_frame()
     df["has_disinformation"] = df["has_disinformation"].astype(object)
     df.loc[0, "has_disinformation"] = None
-    # One failed label should remove exactly one row before monthly rates are computed.
     assert len(analyze.prepare(df)) == len(df) - 1
 
 
 def test_month_window_excludes_months_outside_paper_range():
+    """The default window should drop 2023-12 and 2026-01; a custom window may keep 2026-01."""
     df = analyze.prepare(_labeled_frame())
     stray = df.iloc[[0]].copy()
     stray["month"] = "2026-01"
@@ -396,15 +410,14 @@ def test_month_window_excludes_months_outside_paper_range():
     early["month"] = "2023-12"
     df = pd.concat([df, stray, early], ignore_index=True)
     kept = analyze.filter_month_window(df)
-    # Default window is the paper range, so 2023-12 and 2026-01 are dropped.
     assert set(kept["month"]) == {"2024-01", "2024-02", "2024-03"}
     assert len(kept) == len(df) - 2
-    # Custom window
     custom = analyze.filter_month_window(df, "2024-02", "2026-01")
     assert set(custom["month"]) == {"2024-02", "2024-03", "2026-01"}
 
 
 def test_month_window_rejects_bad_arguments():
+    """Month bounds must be YYYY-MM, and the start must not be after the end."""
     df = analyze.prepare(_labeled_frame())
     with pytest.raises(ValueError):
         analyze.filter_month_window(df, "2024/01", "2025-12")
@@ -413,6 +426,7 @@ def test_month_window_rejects_bad_arguments():
 
 
 def test_analyze_cli_defaults_to_paper_window(tmp_path):
+    """analyze.main should drop a stray 2026-01 post when using the default paper window."""
     df = _labeled_frame()
     stray = df.iloc[[0]].copy()
     stray["month"] = "2026-01"
@@ -428,7 +442,6 @@ def test_analyze_cli_defaults_to_paper_window(tmp_path):
     ])
     assert rc == 0
     monthly = pd.read_csv(tmp_path / "monthly.csv")
-    # The CLI default must drop the stray 2026-01 post, matching the README demo note.
     assert "2026-01" not in set(monthly["month"])
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["n_months"] == 3
