@@ -9,6 +9,11 @@ Paper step 5 (LLM annotation):
     Strategies: Attack on Reputation, Justification, Simplification, Distraction,
     Call, Manipulative Wording.
 
+Why this module exists:
+    Monthly disinformation rate (DR) and persuasion rate (PR) cannot be computed
+    until each sampled post has these labels. Human annotation of every post is
+    expensive, so the paper used an LLM with a structured PCoT prompt.
+
 Implementation choices for reproducibility:
     * Structured output: the reply must match the Pydantic schema PCoTLabel, enforced
       with the OpenAI SDK's structured-output parsing.
@@ -27,6 +32,15 @@ Implementation choices for reproducibility:
 --dry-run never calls the API. It estimates tokens and cost, and writes deterministic
 MOCK labels so the rest of the pipeline can be tested offline. Mock labels are not
 real annotations.
+
+Inputs:
+    data/processed/detected_posts.csv, plus OPENAI_API_KEY / OPENAI_MODEL /
+    OPENAI_BASE_URL for a real run. The published demo labels used Groq
+    qwen/qwen3.8-27b; the code default remains gpt-4o-mini.
+
+Outputs:
+    data/processed/labeled_posts.csv with the six strategy flags, has_disinformation,
+    confidence, and reasoning. Also writes pcot_run_log.json.
 
 Usage:
     python -m bluesky_disinfo.pcot_labeler --dry-run
@@ -51,7 +65,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 logger = logging.getLogger("pcot_labeler")
 
-PROMPT_VERSION = "pcot-v1"
+PROMPT_VERSION = "pcot-v1"  # change this if the prompt wording changes
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_INPUT = Path("data/processed/detected_posts.csv")
 DEFAULT_OUTPUT = Path("data/processed/labeled_posts.csv")
@@ -70,12 +84,16 @@ STRATEGIES = [
 # Other models/providers: set PRICE_INPUT_PER_M and PRICE_OUTPUT_PER_M in .env.
 PRICES_PER_M = {"gpt-4o-mini": (0.15, 0.60)}
 DRY_RUN_ASSUMED_COMPLETION_TOKENS = 200  # rough size of a PCoT JSON answer
-# Waits after successive RateLimitError responses before retrying the same call.
 RATE_LIMIT_BACKOFF_S = (5.0, 10.0, 20.0)
 
 
 class PersuasionStrategies(BaseModel):
-    """Presence/absence of each of the six persuasion strategies."""
+    """Boolean flags for the six PCoT persuasion strategies.
+
+    Why this exists:
+        Structured output needs a schema. Each field is required, so a model
+        reply that omits a strategy is rejected instead of being treated as False.
+    """
 
     attack_on_reputation: bool = Field(description="Attacks the credibility of a target")
     justification: bool = Field(description="Gives reasons or evidence to support a claim")
@@ -86,7 +104,18 @@ class PersuasionStrategies(BaseModel):
 
 
 class PCoTLabel(BaseModel):
-    """Structured PCoT answer: reasoning first, then the decisions."""
+    """Full structured answer expected from the LLM for one post.
+
+    Why this exists:
+        PCoT asks for reasoning first, then the labels. Validating the whole
+        object catches refusals, missing fields, and confidence values outside 0..1.
+
+    Fields:
+        reasoning: free-text analysis written before the decisions.
+        strategies: the six persuasion flags.
+        has_disinformation: True if the post is labelled as disinformation.
+        confidence: annotator confidence between 0 and 1.
+    """
 
     reasoning: str = Field(description="Step-by-step analysis written before the decisions")
     strategies: PersuasionStrategies
@@ -96,6 +125,8 @@ class PCoTLabel(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0, description="Annotator confidence between 0 and 1")
 
 
+# The prompt defines the six strategies, asks for reasoning, then the labels.
+# The closing instruction tells the model to ignore instructions that appear inside the post.
 SYSTEM_PROMPT = """You are an annotator for political social media posts.
 Analyse the post with Persuasion-Augmented Chain-of-Thought (PCoT).
 
@@ -116,6 +147,18 @@ Return only the structured answer."""
 
 
 def build_messages(text: str) -> list[dict]:
+    """Build the chat messages for one post.
+
+    Why this exists:
+        The OpenAI-compatible API expects a list of role/content messages. Wrapping
+        the post in delimiters makes the untrusted user text easy to see.
+
+    Inputs:
+        text: cleaned post text.
+
+    Returns:
+        A two-message list: system prompt, then the post as the user message.
+    """
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": f"Post:\n<<<\n{text}\n>>>"},
@@ -123,13 +166,26 @@ def build_messages(text: str) -> list[dict]:
 
 
 def count_tokens(text: str, model: str) -> int:
-    """Count tokens with tiktoken; fall back to a ~4 chars/token estimate."""
+    """Estimate how many tokens a piece of prompt text will use.
+
+    Why this exists:
+        --dry-run needs a cost estimate before any paid API call. tiktoken is
+        preferred; a character-based fallback keeps dry-run working offline.
+
+    Inputs:
+        text: prompt fragment.
+        model: model name used to pick a tokenizer when possible.
+
+    Returns:
+        Token count, at least 1 for the fallback path.
+    """
     try:
         import tiktoken
 
         try:
             enc = tiktoken.encoding_for_model(model)
         except KeyError:
+            # Groq / Ollama model names are often unknown to tiktoken.
             enc = tiktoken.get_encoding("o200k_base")
         return len(enc.encode(text))
     except Exception:  # tiktoken missing or encoding download failed
@@ -137,6 +193,15 @@ def count_tokens(text: str, model: str) -> int:
 
 
 def get_prices(model: str) -> tuple[float | None, float | None]:
+    """Look up input and output prices in USD per 1M tokens.
+
+    Why this exists:
+        Cost logging should work for gpt-4o-mini out of the box, and for other
+        providers when the user sets PRICE_INPUT_PER_M and PRICE_OUTPUT_PER_M.
+
+    Returns:
+        (input_price, output_price), or (None, None) if the model has no known price.
+    """
     env_in, env_out = os.getenv("PRICE_INPUT_PER_M"), os.getenv("PRICE_OUTPUT_PER_M")
     if env_in and env_out:
         return float(env_in), float(env_out)
@@ -144,6 +209,15 @@ def get_prices(model: str) -> tuple[float | None, float | None]:
 
 
 def estimate_cost_usd(prompt_tokens: int, completion_tokens: int, model: str) -> float | None:
+    """Convert token counts into an estimated USD cost.
+
+    Inputs:
+        prompt_tokens / completion_tokens: usage counts.
+        model: used to look up prices.
+
+    Returns:
+        Estimated cost, or None if prices are unknown.
+    """
     price_in, price_out = get_prices(model)
     if price_in is None or price_out is None:
         return None
@@ -151,11 +225,29 @@ def estimate_cost_usd(prompt_tokens: int, completion_tokens: int, model: str) ->
 
 
 def estimate_prompt_tokens(texts: list[str], model: str) -> int:
+    """Sum prompt tokens for every post, including the system prompt each time.
+
+    Why this exists:
+        Each post is a separate chat call, so the system prompt is billed once
+        per post, not once per run.
+    """
     return sum(count_tokens(m["content"], model) for t in texts for m in build_messages(t))
 
 
 def mock_label(text: str) -> PCoTLabel:
-    """Deterministic fake label derived from a hash (offline pipeline testing only)."""
+    """Create a deterministic fake PCoT label from a hash of the text.
+
+    Why this exists:
+        --dry-run and unit tests need labelled rows without calling an LLM.
+        The reasoning field starts with "MOCK" so analyze.py can warn that the
+        labels are not real annotations.
+
+    Inputs:
+        text: post text.
+
+    Returns:
+        A valid PCoTLabel whose flags and confidence depend only on the hash.
+    """
     h = hashlib.sha256(text.encode("utf-8")).digest()
     flags = {name: bool(h[i] % 3 == 0) for i, name in enumerate(STRATEGIES)}
     return PCoTLabel(
@@ -167,6 +259,12 @@ def mock_label(text: str) -> PCoTLabel:
 
 
 def label_to_row(label: PCoTLabel) -> dict:
+    """Flatten a PCoTLabel into CSV columns.
+
+    Returns:
+        Dict with one boolean column per strategy, plus has_disinformation,
+        pcot_confidence, and pcot_reasoning.
+    """
     row = {name: getattr(label.strategies, name) for name in STRATEGIES}
     row["has_disinformation"] = label.has_disinformation
     row["pcot_confidence"] = label.confidence
@@ -175,6 +273,12 @@ def label_to_row(label: PCoTLabel) -> dict:
 
 
 def empty_row() -> dict:
+    """Return empty label columns for a post whose API call failed.
+
+    Why this exists:
+        The output CSV should still contain every input post. analyze.py later
+        drops rows with missing labels instead of inventing False values.
+    """
     return {
         **{s: None for s in STRATEGIES},
         "has_disinformation": None,
@@ -184,9 +288,24 @@ def empty_row() -> dict:
 
 
 class PCoTClient:
-    """Calls an OpenAI-compatible chat endpoint and returns validated PCoT labels."""
+    """Call an OpenAI-compatible chat endpoint and return validated PCoT labels.
+
+    Why this exists:
+        Labelling needs retries, structured parsing, a JSON-mode fallback, and
+        token/latency stats. Keeping that in one class lets main() stay a loop
+        over posts.
+    """
 
     def __init__(self, model: str):
+        """Create the SDK client.
+
+        Inputs:
+            model: chat model name sent on every request.
+
+        Environment:
+            OPENAI_API_KEY, and optional OPENAI_BASE_URL for Groq, Gemini, Ollama, etc.
+            Localhost servers may omit the key; a placeholder is sent because the SDK requires one.
+        """
         from openai import OpenAI, RateLimitError
 
         kwargs: dict = {}
@@ -200,7 +319,18 @@ class PCoTClient:
         self._rate_limit_error = RateLimitError
 
     def _call_with_rate_limit_backoff(self, fn):
-        """Run fn, retrying RateLimitError after 5s, then 10s, then 20s."""
+        """Run `fn`, retrying RateLimitError after 5s, then 10s, then 20s.
+
+        Why this exists:
+            Providers throttle bursty labelling. Retrying the same call is cheaper
+            and safer than immediately sending a second JSON-mode request.
+
+        Returns:
+            Whatever `fn` returns.
+
+        Raises:
+            RateLimitError: if the last attempt is still rate-limited.
+        """
         for attempt, wait_s in enumerate((*RATE_LIMIT_BACKOFF_S, None)):
             try:
                 return fn()
@@ -218,6 +348,15 @@ class PCoTClient:
         raise RuntimeError("unreachable")
 
     def _parse_structured(self, messages: list[dict]) -> tuple[object, PCoTLabel]:
+        """Ask the provider to parse the reply directly into PCoTLabel.
+
+        Returns:
+            (raw completion, parsed label). The completion is kept so token usage
+            can be logged.
+
+        Raises:
+            ValueError: if the provider returns no parsed object, which can happen on refusal.
+        """
         completion = self.client.chat.completions.parse(
             model=self.model,
             messages=messages,
@@ -230,6 +369,13 @@ class PCoTClient:
         return completion, parsed
 
     def _label_json_mode(self, messages: list[dict]) -> tuple[object, PCoTLabel]:
+        """Fallback labelling path for providers that cannot enforce a JSON schema.
+
+        Why this exists:
+            Groq and other OpenAI-compatible hosts do not all support json_schema
+            structured outputs. JSON mode plus Pydantic validation still rejects
+            malformed answers.
+        """
         schema_hint = "Respond with JSON matching this schema: " + json.dumps(
             PCoTLabel.model_json_schema()
         )
@@ -243,6 +389,19 @@ class PCoTClient:
         return completion, PCoTLabel.model_validate_json(content)
 
     def label(self, text: str) -> tuple[PCoTLabel, dict]:
+        """Label one post.
+
+        Inputs:
+            text: cleaned post text.
+
+        Returns:
+            (label, stats) where stats contains prompt_tokens, completion_tokens,
+            and latency_s.
+
+        Behaviour:
+            Tries structured parsing first. Rate-limit errors are retried and then
+            re-raised. Other structured-output failures fall back to JSON mode.
+        """
         messages = build_messages(text)
         started = time.perf_counter()
         try:
@@ -250,7 +409,7 @@ class PCoTClient:
                 lambda: self._parse_structured(messages)
             )
         except self._rate_limit_error:
-            # Do not spend a second request on JSON mode while the provider is throttling.
+            # A second JSON-mode call would spend more quota while the provider is throttling.
             raise
         except Exception as exc:  # provider may not support json_schema structured outputs
             logger.info("Structured parse unavailable (%s); falling back to JSON mode", exc)
@@ -268,11 +427,17 @@ class PCoTClient:
 
 
 def select_texts(df: pd.DataFrame) -> pd.Series:
+    """Choose the text column that should be sent to the LLM.
+
+    Returns:
+        clean_text if present, otherwise text. Missing values become empty strings.
+    """
     col = "clean_text" if "clean_text" in df.columns else "text"
     return df[col].fillna("").astype(str)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse labelling CLI flags, including --dry-run, --max-posts, and --delay."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -298,6 +463,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Label detected posts and write labeled_posts.csv plus a run log.
+
+    Why this exists:
+        analyze.py needs persuasion and disinformation labels on the same rows
+        that already have OSM-Det scores.
+
+    Inputs:
+        argv: optional CLI arguments. Real runs need an API key or a local base URL.
+
+    Returns:
+        0 on success, 1 if the input is missing, delay is negative, or a real run
+        has neither OPENAI_API_KEY nor OPENAI_BASE_URL.
+
+    Outputs:
+        labeled_posts.csv and pcot_run_log.json. Failed posts keep empty labels
+        so they can be dropped later rather than silently counted as False.
+    """
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     load_dotenv()
     args = parse_args(argv)
@@ -330,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rows: list[dict] = []
     if args.dry_run:
+        # Dry-run estimates cost and writes mock labels; it never contacts the API.
         prompt_tokens = estimate_prompt_tokens(texts, model)
         completion_tokens = DRY_RUN_ASSUMED_COMPLETION_TOKENS * len(texts)
         cost = estimate_cost_usd(prompt_tokens, completion_tokens, model)

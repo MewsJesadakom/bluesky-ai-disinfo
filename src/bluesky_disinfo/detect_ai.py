@@ -5,6 +5,11 @@ Paper step 4 (AI-text detection):
     model's AI probability was at least 0.5. The paper notes that no threshold
     sensitivity analysis was done, so this script adds an optional --sweep.
 
+Why this module exists:
+    Monthly AI rate (AR) is the share of sampled posts that OSM-Det marks as
+    AI-generated. The detector has to run locally, on the cleaned sample, before
+    persuasion and disinformation labels can be compared with AR.
+
 Model (verified on Hugging Face, 2026-12-20):
     https://huggingface.co/tarryzhang/OSM-Det
     * Architecture: LongformerForSequenceClassification (Longformer-base-4096).
@@ -16,6 +21,13 @@ Model (verified on Hugging Face, 2026-12-20):
 torch and transformers are imported lazily, so --mock works without them.
 --mock produces deterministic pseudo-probabilities from a hash of the text.
 It is ONLY for smoke-testing the pipeline; mock outputs are not detection results.
+
+Inputs:
+    data/processed/sampled_posts.csv from preprocess.py.
+
+Outputs:
+    data/processed/detected_posts.csv with ai_prob, is_ai, detector_model, and
+    detector_threshold. Also prints a small threshold table.
 
 Usage:
     python -m bluesky_disinfo.detect_ai --mock
@@ -37,14 +49,26 @@ logger = logging.getLogger("detect_ai")
 OSM_DET_MODEL_ID = "tarryzhang/OSM-Det"
 OSM_DET_URL = "https://huggingface.co/tarryzhang/OSM-Det"
 AI_LABEL_INDEX = 1  # per the OSM-Det model card: 0 = human-written, 1 = AI-generated
-MAX_TOKENS = 4096
+MAX_TOKENS = 4096  # Longformer-base-4096 context limit
 
 DEFAULT_INPUT = Path("data/processed/sampled_posts.csv")
 DEFAULT_OUTPUT = Path("data/processed/detected_posts.csv")
 
 
 def resolve_device(requested: str) -> str:
-    """Pick mps (Apple Silicon) > cuda > cpu when requested == "auto"."""
+    """Choose the torch device used for local OSM-Det inference.
+
+    Why this exists:
+        The same script should run on a laptop CPU, an NVIDIA GPU, or Apple
+        Silicon without the user having to know which accelerator is present.
+
+    Inputs:
+        requested: "auto", "cpu", "mps", or "cuda".
+
+    Returns:
+        The requested device unchanged, unless it is "auto". In that case the
+        preference order is mps, then cuda, then cpu.
+    """
     import torch
 
     if requested != "auto":
@@ -57,7 +81,17 @@ def resolve_device(requested: str) -> str:
 
 
 class OSMDetDetector:
-    """Thin wrapper around the OSM-Det sequence classifier."""
+    """Load OSM-Det once and score batches of post texts.
+
+    Why this exists:
+        Downloading and placing the Longformer weights is expensive. One detector
+        instance is reused for every post in the sample.
+
+    Inputs to __init__:
+        model_id: Hugging Face model id, default tarryzhang/OSM-Det.
+        device: "auto" or an explicit torch device.
+        max_tokens: tokenizer truncation length, capped at 4096.
+    """
 
     def __init__(
         self, model_id: str = OSM_DET_MODEL_ID, device: str = "auto", max_tokens: int = 512
@@ -69,17 +103,33 @@ class OSMDetDetector:
         self.device = resolve_device(device)
         self.max_tokens = min(max_tokens, MAX_TOKENS)
         logger.info("Loading %s on %s", model_id, self.device)
+        # First run downloads the tokenizer and ~595 MB of weights into the HF cache.
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.model = AutoModelForSequenceClassification.from_pretrained(model_id)
         self.model.to(self.device)
+        # eval() disables dropout so the same post gets a stable score on reruns.
         self.model.eval()
 
     def predict_ai_prob(self, texts: list[str], batch_size: int = 8) -> list[float]:
-        """Return P(AI-generated) for each text."""
+        """Score each text with P(AI-generated).
+
+        Why this exists:
+            The paper's AR metric needs a probability, then a 0.5 threshold.
+            Softmax converts the model's two class logits into that probability.
+
+        Inputs:
+            texts: cleaned post strings, in the same order as the sample table.
+            batch_size: how many posts to score together. Larger batches are
+            faster but use more memory.
+
+        Returns:
+            A list of floats in [0, 1], one AI probability per input text.
+        """
         probs: list[float] = []
         torch = self.torch
         for start in range(0, len(texts), batch_size):
             batch = texts[start : start + batch_size]
+            # padding makes a rectangular tensor; truncation protects the 4096-token limit.
             inputs = self.tokenizer(
                 batch,
                 return_tensors="pt",
@@ -88,6 +138,7 @@ class OSMDetDetector:
                 max_length=self.max_tokens,
             ).to(self.device)
             with torch.no_grad():
+                # Inference only: skip gradient tracking to save memory and time.
                 logits = self.model(**inputs).logits
             batch_probs = torch.softmax(logits, dim=-1)[:, AI_LABEL_INDEX]
             probs.extend(float(p) for p in batch_probs.cpu())
@@ -95,18 +146,54 @@ class OSMDetDetector:
 
 
 def mock_ai_prob(text: str) -> float:
-    """Deterministic pseudo-probability in [0, 1) derived from the text hash (testing only)."""
+    """Return a fake AI probability derived from the text hash.
+
+    Why this exists:
+        Tests and --mock need the rest of the pipeline to run without downloading
+        OSM-Det. A hash is deterministic, so the same text always gets the same
+        fake score. These values are not detection results.
+
+    Inputs:
+        text: post text.
+
+    Returns:
+        A float in [0, 1).
+    """
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return int(digest[:8], 16) / 0xFFFFFFFF
 
 
 def label_with_threshold(probs: pd.Series, threshold: float) -> pd.Series:
-    """A post is AI-generated when ai_prob >= threshold."""
+    """Convert AI probabilities into boolean is_ai labels.
+
+    Why this exists:
+        The paper labels a post AI-generated when the OSM-Det probability is at
+        least 0.5. Keeping the threshold as an argument also supports --sweep.
+
+    Inputs:
+        probs: series of ai_prob values.
+        threshold: cut-off in [0, 1].
+
+    Returns:
+        Boolean series, True where probability >= threshold.
+    """
     return probs >= threshold
 
 
 def threshold_sweep(probs: pd.Series, thresholds: list[float]) -> pd.DataFrame:
-    """For each threshold, report how many posts would be labelled AI and the AI rate."""
+    """Show how the AI count and AI rate change if the cut-off changes.
+
+    Why this exists:
+        The paper used 0.5 and did not report a sensitivity analysis. This table
+        lets a reader see whether a nearby threshold would change AR a lot.
+
+    Inputs:
+        probs: ai_prob series for the current sample.
+        thresholds: list of cut-offs to evaluate.
+
+    Returns:
+        DataFrame with columns threshold, n_posts, n_ai, and ai_rate.
+    """
     rows = []
     for t in thresholds:
         flags = label_with_threshold(probs, t)
@@ -122,6 +209,17 @@ def threshold_sweep(probs: pd.Series, thresholds: list[float]) -> pd.DataFrame:
 
 
 def parse_thresholds(value: str) -> list[float]:
+    """Parse --sweep into a list of thresholds.
+
+    Inputs:
+        value: comma-separated numbers, for example "0.3,0.5,0.7".
+
+    Returns:
+        List of floats.
+
+    Raises:
+        argparse.ArgumentTypeError: if any value is outside [0, 1].
+    """
     thresholds = [float(v) for v in value.split(",") if v.strip()]
     for t in thresholds:
         if not 0.0 <= t <= 1.0:
@@ -130,6 +228,7 @@ def parse_thresholds(value: str) -> list[float]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse detector CLI flags, including --mock, --threshold, and --sweep."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -159,6 +258,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Score sampled posts and write detected_posts.csv.
+
+    Why this exists:
+        pcot_labeler.py and analyze.py need is_ai / ai_prob on every sampled post.
+
+    Inputs:
+        argv: optional CLI arguments. Reads the sampled CSV from preprocess.py.
+
+    Returns:
+        0 on success, 1 if the input file is missing.
+
+    Outputs:
+        Writes the detected CSV and prints a threshold-sensitivity table.
+        --mock writes fake scores and sets detector_model to "mock".
+    """
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
     if not args.input.exists():
