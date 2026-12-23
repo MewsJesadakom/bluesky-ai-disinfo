@@ -1,0 +1,3 @@
+# Local AI-text detection with OSM-Det (Longformer). Install only when running detect_ai.py without --mock.
+torch>=2.2
+transformers>=4.40

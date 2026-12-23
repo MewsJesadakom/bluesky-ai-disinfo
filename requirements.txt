@@ -1,0 +1,18 @@
+# Core pipeline (collection, preprocessing, PCoT labelling, analysis, tests)
+pandas>=2.0
+numpy>=1.26
+scipy>=1.11
+matplotlib>=3.8
+seaborn>=0.13
+requests>=2.31
+python-dotenv>=1.0
+pydantic>=2.5
+openai>=1.40
+tiktoken>=0.7
+
+# Development
+pytest>=8.0
+ruff>=0.5
+
+# Local AI-text detection (OSM-Det). Heavy; not needed for tests or CI.
+-r requirements-ml.txt
